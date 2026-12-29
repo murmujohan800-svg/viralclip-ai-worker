@@ -1,0 +1,7 @@
+fastapi
+uvicorn[standard]
+pydantic>=2
+
+# Phase 3B (real pipeline) — uncomment when implementing pipeline.py:
+# yt-dlp
+# faster-whisper
