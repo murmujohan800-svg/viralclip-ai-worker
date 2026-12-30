@@ -18,10 +18,17 @@ import os
 import secrets
 from typing import Optional
 
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 app = FastAPI(title="ViralClip AI Worker", version="0.1.0")
+
+# Phase 3B: rendered clips/posters are served under /files/<name> from this
+# folder (ephemeral on Render free — files vanish on restart/redeploy).
+OUTPUT_DIR = os.getenv("CLIP_OUTPUT_DIR", "/tmp/viralclip_clips")
+os.makedirs(OUTPUT_DIR, exist_ok=True)
+app.mount("/files", StaticFiles(directory=OUTPUT_DIR), name="files")
 
 WORKER_SECRET = os.getenv("CLIPPING_WORKER_SECRET", "")
 MODE = os.getenv("WORKER_MODE", "demo")  # "demo" | "live"
@@ -116,7 +123,7 @@ def health():
 
 
 @app.post("/api/worker/scan")
-def scan(req: ScanRequest, x_worker_secret: Optional[str] = Header(default=None)):
+def scan(req: ScanRequest, request: Request, x_worker_secret: Optional[str] = Header(default=None)):
     check_secret(x_worker_secret)
     if MODE != "live":
         return {
@@ -139,6 +146,16 @@ def scan(req: ScanRequest, x_worker_secret: Optional[str] = Header(default=None)
         )
     except NotImplementedError as exc:
         raise HTTPException(status_code=501, detail=str(exc))
+    except Exception as exc:  # download/whisper/ffmpeg failure -> clean 502
+        raise HTTPException(status_code=502, detail=f"Live pipeline error: {str(exc)[:300]}")
+
+    # Absolutise /files URLs so the app (different origin) can preview them.
+    base = str(request.base_url).rstrip("/")
+    for clip in clips:
+        for key in ("videoUrl", "thumbnailUrl"):
+            val = clip.get(key)
+            if isinstance(val, str) and val.startswith("/files/"):
+                clip[key] = base + val
     return {"mode": "live", "message": "Live scan complete.", "clips": clips, "videosScanned": len(req.videos)}
 
 

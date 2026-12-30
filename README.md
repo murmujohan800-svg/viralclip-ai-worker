@@ -32,11 +32,38 @@ Deploy this folder as a web service (Render / Railway / Cloud Run):
 - After deploy, set the ViralClip AI app's `CLIPPING_WORKER_URL` to the
   deployed URL and the **same** `CLIPPING_WORKER_SECRET` in AI Studio Secrets.
 
-## Phase 3B — real pipeline (next)
-Implement in `pipeline.py`:
+## Phase 3B — real pipeline (implemented v1 in pipeline.py)
 1. `download_video` — yt-dlp, best ≤720p, permissioned channels only
-2. `transcribe_audio` — faster-whisper (Hindi/English/Hinglish)
-3. `score_moments` — hook scoring (transcript + audio energy, optional Gemini)
-4. `render_clip` — FFmpeg 1080×1920 crop + burned ASS subtitles + thumbnail
-5. Serve rendered files (worker `/files/...` URL or cloud storage) so the
-   app can preview them; then set `WORKER_MODE=live`.
+2. `transcribe_audio` — faster-whisper (env `WHISPER_MODEL`, default `tiny`,
+   int8 CPU); Hindi→`hi`, English→`en`, Hinglish→auto-detect
+3. `score_moments` — hook scoring over transcript windows (questions, hook
+   words EN/Hindi/Hinglish, numbers, speech density)
+4. `render_clip` — FFmpeg 1080×1920 centre-crop + burned ASS subtitles +
+   poster thumbnail; files served by the worker at `/files/<name>`
+5. `process_video_clips` — up to `MAX_VIDEOS_PER_SCAN` (default 2) videos →
+   up to 3 clips with `mode:"live"` + absolute `videoUrl`
+   (main.py absolutises `/files/...` against the worker base URL)
+
+Env knobs: `WHISPER_MODEL=tiny`, `CLIP_OUTPUT_DIR=/tmp/viralclip_clips`,
+`MAX_VIDEOS_PER_SCAN=2`, `VIRAL_SCORE_THRESHOLD=60`.
+
+### Known limits (v1)
+- **Synchronous scan**: download+transcribe+render in one request. On a
+  small CPU this can exceed the app's 120s wait (app then falls back to
+  demo clips). Async jobs are a later upgrade.
+- **Render free (0.1 CPU / 512 MB)** may be too small/slow for Whisper —
+  expect to test there, then likely upgrade (e.g. 2 GB RAM instance).
+- Files in `/tmp` vanish on restart/redeploy (no persistent disk on free).
+  Move `CLIP_OUTPUT_DIR` to object storage in Phase 3C.
+- Local test passed (Dec 30): Hindi voice sample → transcript → scored
+  windows → 1080×1920 MP4 with burned captions → served at `/files/...`.
+
+### Go-live checklist
+1. Upload updated `main.py`, `pipeline.py`, `requirements.txt`, `README.md`
+   to GitHub repo root → Render auto-deploys (build installs new deps).
+2. Keep `WORKER_MODE=demo` first; check `/health` still OK after deploy.
+3. Set `WORKER_MODE=live` in Render env → redeploy/restart.
+4. In the app: Scan Now on a permissioned channel → clips should arrive
+   with `mode:"live"` badges and worker `/files/...` video URLs.
+   If the app preview cannot play them yet, the app still needs a small
+   Step-3B prompt to store/preview `videoUrl` on ClipItem.
