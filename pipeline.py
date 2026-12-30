@@ -96,6 +96,15 @@ def download_video(url: str, out_dir: str) -> str:
         "retries": 2,
         "socket_timeout": 30,
     }
+    # YouTube increasingly withholds formats from datacenter IPs unless the
+    # request is authenticated ("This video is not available" / SABR-only
+    # formats). If a cookies file is provided (Render Secret File at
+    # /etc/secrets/cookies.txt, or env YOUTUBE_COOKIES_FILE), use it.
+    # NEVER put real cookies in git or chat — Render secret files only.
+    cookiefile = os.getenv("YOUTUBE_COOKIES_FILE") or "/etc/secrets/cookies.txt"
+    if cookiefile and os.path.exists(cookiefile):
+        opts["cookiefile"] = cookiefile
+        print(f"[pipeline] using YouTube cookies file: {cookiefile}")
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=True)
         path = ydl.prepare_filename(info)
