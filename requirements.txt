@@ -2,7 +2,7 @@ fastapi
 uvicorn[standard]
 pydantic>=2
 # Phase 3B real pipeline
-yt-dlp>=2024.8.0
+yt-dlp[default,deno]==2026.12.12
 faster-whisper>=1.0.0
 imageio-ffmpeg>=0.5.1
 numpy

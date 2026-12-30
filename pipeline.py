@@ -29,6 +29,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import textwrap
 
 # ---------------------------------------------------------------- helpers
@@ -95,19 +96,32 @@ def download_video(url: str, out_dir: str) -> str:
         "no_warnings": True,
         "retries": 2,
         "socket_timeout": 30,
+        # imageio-ffmpeg supplies a binary even when system ffmpeg is absent.
+        "ffmpeg_location": _ffmpeg(),
     }
     # YouTube increasingly withholds formats from datacenter IPs unless the
     # request is authenticated ("This video is not available" / SABR-only
     # formats). If a cookies file is provided (Render Secret File at
     # /etc/secrets/cookies.txt, or env YOUTUBE_COOKIES_FILE), use it.
     # NEVER put real cookies in git or chat — Render secret files only.
-    cookiefile = os.getenv("YOUTUBE_COOKIES_FILE") or "/etc/secrets/cookies.txt"
-    if cookiefile and os.path.exists(cookiefile):
-        opts["cookiefile"] = cookiefile
-        print(f"[pipeline] using YouTube cookies file: {cookiefile}")
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=True)
-        path = ydl.prepare_filename(info)
+    cookie_source = os.getenv("YOUTUBE_COOKIES_FILE") or "/etc/secrets/cookies.txt"
+    cookie_copy = None
+    if cookie_source and os.path.exists(cookie_source):
+        # yt-dlp writes the cookie jar back when YoutubeDL closes. Render
+        # Secret Files are read-only, so always give yt-dlp a writable copy.
+        fd, cookie_copy = tempfile.mkstemp(prefix="viralclip_cookies_", suffix=".txt")
+        os.close(fd)
+        shutil.copyfile(cookie_source, cookie_copy)
+        os.chmod(cookie_copy, 0o600)
+        opts["cookiefile"] = cookie_copy
+        print("[pipeline] using a writable copy of YouTube cookies")
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+            path = ydl.prepare_filename(info)
+    finally:
+        if cookie_copy and os.path.exists(cookie_copy):
+            os.remove(cookie_copy)
     if not os.path.exists(path):
         # container may have been converted/merged under a different ext
         for cand in sorted(os.listdir(out_dir)):
