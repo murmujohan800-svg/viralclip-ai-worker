@@ -5,7 +5,8 @@ This worker is the separate Python backend that the ViralClip AI web app
 heavy video work: download → transcribe → score → cut → subtitles.
 
 ## Contract (matches the app's clippingService.ts / server.ts)
-- `GET  /health` → `{ ok, service, mode, pipelineReady }`
+- `GET  /health` → `{ ok, service, mode, pipelineReady, commit, ytDlpVersion, cookiesConfigured }`
+  (runtime metadata only; never cookie values or secrets)
 - `POST /api/worker/scan`  (header `x-worker-secret`)
   - Request: `{ channelInput, language, minDurationSec, maxDurationSec, videos? }`
   - Demo mode response: `{ mode:"demo", message, clips:[GeneratedClipDraft...], videosScanned }`
@@ -46,6 +47,10 @@ Deploy this folder as a web service (Render / Railway / Cloud Run):
 
 Env knobs: `WHISPER_MODEL=tiny`, `CLIP_OUTPUT_DIR=/tmp/viralclip_clips`,
 `MAX_VIDEOS_PER_SCAN=2`, `VIRAL_SCORE_THRESHOLD=60`.
+YouTube diagnostics/network knobs: `YTDLP_RETRIES=0` (default; avoid hammering
+a refused IP), `YTDLP_FORCE_IPV4=1` (default), `YTDLP_VERBOSE=0` (set to `1`
+for a controlled debug run). `YOUTUBE_PLAYER_CLIENTS` can override the ordered fallback clients. Pipeline
+output is line-buffered so Render logs show each attempted client.
 
 ### Known limits (v1)
 - **Synchronous scan**: download+transcribe+render in one request. On a
@@ -55,15 +60,31 @@ Env knobs: `WHISPER_MODEL=tiny`, `CLIP_OUTPUT_DIR=/tmp/viralclip_clips`,
   expect to test there, then likely upgrade (e.g. 2 GB RAM instance).
 - Files in `/tmp` vanish on restart/redeploy (no persistent disk on free).
   Move `CLIP_OUTPUT_DIR` to object storage in Phase 3C.
+- **YouTube download block (seen Dec 30/Jan 2)**: yt-dlp on cloud IPs can get
+  HTTP 429/403, bot checks, or `Failed to extract any player response` even
+  when the same public video works locally. The worker uses a writable
+  temporary copy of an optional Render **Secret File** named `cookies.txt`
+  (mounted at `/etc/secrets/cookies.txt`), because yt-dlp writes the cookie
+  jar back on exit and Render Secret Files are read-only. It also tries
+  API-only player-client fallbacks and avoids automatic retries. Cookies are
+  a login session: never commit them, never share them in chat; delete the
+  secret file and revoke sessions when no longer needed. Cookies alone do
+  not guarantee that a datacenter egress IP is accepted. If every client
+  fails, the next options are a PO-token provider, a suitable proxy, or a
+  different host/egress—not repeated scans. The worker pins yt-dlp
+  2026.12.12 with its default/Deno extras for current compatibility.
 - Local test passed (Dec 30): Hindi voice sample → transcript → scored
   windows → 1080×1920 MP4 with burned captions → served at `/files/...`.
 
 ### Go-live checklist
 1. Upload updated `main.py`, `pipeline.py`, `requirements.txt`, `README.md`
    to GitHub repo root → Render auto-deploys (build installs new deps).
-2. Keep `WORKER_MODE=demo` first; check `/health` still OK after deploy.
-3. Set `WORKER_MODE=live` in Render env → redeploy/restart.
-4. In the app: Scan Now on a permissioned channel → clips should arrive
-   with `mode:"live"` badges and worker `/files/...` video URLs.
-   If the app preview cannot play them yet, the app still needs a small
-   Step-3B prompt to store/preview `videoUrl` on ClipItem.
+2. Keep `WORKER_MODE=live`; check `/health` for the new commit and
+   `ytDlpVersion=2026.12.12`. The `cookiesConfigured` field is only a boolean.
+3. Let any active YouTube rate-limit cool down; do not repeatedly probe.
+4. In the app: one Scan Now on a permissioned channel. Acceptance requires
+   `mode:"live"` clips and playable worker `/files/...` URLs—HTTP 200,
+   health 200, or DEMO cards alone are not acceptance.
+   Do not approve/post DEMO clips; publishing remains disabled until Phase 4
+   OAuth. If the app preview cannot play them yet, the app still needs a
+   small Step-3B prompt to store/preview `videoUrl` on ClipItem.

@@ -119,7 +119,26 @@ def root():
 
 @app.get("/health")
 def health():
-    return {"ok": True, "service": "viralclip-worker", "mode": MODE, "pipelineReady": MODE == "live"}
+    try:
+        import yt_dlp
+
+        yt_dlp_version = yt_dlp.version.__version__
+    except Exception:
+        yt_dlp_version = "unavailable"
+    cookie_configured = bool(
+        os.getenv("YOUTUBE_COOKIES_FILE") or os.path.exists("/etc/secrets/cookies.txt")
+    )
+    # Only non-secret runtime metadata is exposed here. Cookie values, worker
+    # secrets, API keys, and proxy credentials must never be returned.
+    return {
+        "ok": True,
+        "service": "viralclip-worker",
+        "mode": MODE,
+        "pipelineReady": MODE == "live",
+        "commit": os.getenv("RENDER_GIT_COMMIT", ""),
+        "ytDlpVersion": yt_dlp_version,
+        "cookiesConfigured": cookie_configured,
+    }
 
 
 @app.post("/api/worker/scan")
@@ -148,6 +167,15 @@ def scan(req: ScanRequest, request: Request, x_worker_secret: Optional[str] = He
         raise HTTPException(status_code=501, detail=str(exc))
     except Exception as exc:  # download/whisper/ffmpeg failure -> clean 502
         raise HTTPException(status_code=502, detail=f"Live pipeline error: {str(exc)[:300]}")
+
+    if not clips:
+        # Do not report a successful live scan when every video failed. The
+        # app can then surface an error instead of silently creating DEMO
+        # clips, while the worker logs retain the extraction/render cause.
+        raise HTTPException(
+            status_code=502,
+            detail="Live pipeline produced no clips; see worker logs for extraction/render errors",
+        )
 
     # Absolutise /files URLs so the app (different origin) can preview them.
     base = str(request.base_url).rstrip("/")

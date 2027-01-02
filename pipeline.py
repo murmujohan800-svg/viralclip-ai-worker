@@ -29,8 +29,15 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import textwrap
+
+# Render captures stdout/stderr as pipes. Line buffering makes pipeline
+# diagnostics visible while the long-running worker is still active.
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(line_buffering=True)
 
 # ---------------------------------------------------------------- helpers
 
@@ -71,6 +78,36 @@ def get_duration(path: str) -> float:
 # ---------------------------------------------------------------- step 1
 
 
+def _env_flag(name: str, default: bool = False) -> bool:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _non_retryable_video_error(exc: Exception) -> bool:
+    """Do not spend more YouTube requests on malformed/inaccessible URLs."""
+    message = str(exc).lower()
+    markers = (
+        "incomplete youtube id",
+        "private video",
+        "deleted video",
+        "sign in to confirm your age",
+    )
+    return any(marker in message for marker in markers)
+
+
+def _client_supports_cookies(client: str) -> bool:
+    if client == "default":
+        return True
+    # Some Innertube clients cannot send an account cookie jar. Trying those
+    # without the cookie file is more useful than sending an incompatible
+    # request; the cookie itself is never logged.
+    from yt_dlp.extractor.youtube._base import INNERTUBE_CLIENTS
+
+    return bool(INNERTUBE_CLIENTS.get(client, {}).get("SUPPORTS_COOKIES", True))
+
+
 def download_video(url: str, out_dir: str) -> str:
     """Download `url` into out_dir (best <=720p). Returns the file path.
 
@@ -87,15 +124,22 @@ def download_video(url: str, out_dir: str) -> str:
 
     import yt_dlp
 
+    verbose = _env_flag("YTDLP_VERBOSE")
     opts = {
         "format": "bv*[height<=720]+ba/b[height<=720]/b",
         "merge_output_format": "mp4",
         "outtmpl": os.path.join(out_dir, "input.%(ext)s"),
         "noplaylist": True,
-        "quiet": True,
-        "no_warnings": True,
-        "retries": 2,
+        # Keep HTTP warnings visible for Render diagnostics, but avoid a
+        # progress-bar flood in the log. Do not automatically retry a refused
+        # request: repeated probes can worsen an IP rate limit.
+        "quiet": False,
+        "no_warnings": False,
+        "noprogress": True,
+        "verbose": verbose,
+        "retries": max(0, int(os.getenv("YTDLP_RETRIES", "0"))),
         "socket_timeout": 30,
+        "force_ipv4": _env_flag("YTDLP_FORCE_IPV4", True),
         # imageio-ffmpeg supplies a binary even when system ffmpeg is absent.
         "ffmpeg_location": _ffmpeg(),
     }
@@ -114,30 +158,41 @@ def download_video(url: str, out_dir: str) -> str:
         shutil.copyfile(cookie_source, cookie_copy)
         os.chmod(cookie_copy, 0o600)
         opts["cookiefile"] = cookie_copy
-        print("[pipeline] using a writable copy of YouTube cookies")
-    # Try the default extractor first, then a few known YouTube player
-    # clients if YouTube does not return a player response. This is only for
-    # public/permissioned videos; never use this to bypass access controls.
+        print("[pipeline] using a writable copy of YouTube cookies", flush=True)
+
+    # Try the default extractor first, then known YouTube player clients if
+    # YouTube does not return a player response. This is only for public or
+    # explicitly permissioned videos; never bypass access controls.
     player_clients = os.getenv(
-        "YOUTUBE_PLAYER_CLIENTS", "default,web_embedded,android_vr,mweb"
+        "YOUTUBE_PLAYER_CLIENTS", "default,web_embedded,android_vr,mweb,tv_downgraded"
     )
     last_error = None
     try:
         for client in [c.strip() for c in player_clients.split(",") if c.strip()]:
             attempt_opts = dict(opts)
             if client != "default":
+                # API-only attempts avoid repeatedly downloading the watch
+                # page, which is often the first request rate-limited by
+                # YouTube from a datacenter address.
                 attempt_opts["extractor_args"] = {
-                    "youtube": {"player_client": [client]}
+                    "youtube": {
+                        "player_client": [client],
+                        "player_skip": ["webpage"],
+                    }
                 }
+                if cookie_copy and not _client_supports_cookies(client):
+                    attempt_opts.pop("cookiefile", None)
             try:
-                print(f"[pipeline] yt-dlp player client: {client}")
+                print(f"[pipeline] yt-dlp player client: {client}", flush=True)
                 with yt_dlp.YoutubeDL(attempt_opts) as ydl:
                     info = ydl.extract_info(url, download=True)
                     path = ydl.prepare_filename(info)
                 break
             except Exception as exc:
+                if _non_retryable_video_error(exc):
+                    raise
                 last_error = exc
-                print(f"[pipeline] {client} failed: {exc}")
+                print(f"[pipeline] {client} failed: {exc}", flush=True)
         else:
             raise RuntimeError(f"yt-dlp failed for all player clients: {last_error}")
     finally:
