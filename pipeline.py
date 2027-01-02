@@ -115,10 +115,31 @@ def download_video(url: str, out_dir: str) -> str:
         os.chmod(cookie_copy, 0o600)
         opts["cookiefile"] = cookie_copy
         print("[pipeline] using a writable copy of YouTube cookies")
+    # Try the default extractor first, then a few known YouTube player
+    # clients if YouTube does not return a player response. This is only for
+    # public/permissioned videos; never use this to bypass access controls.
+    player_clients = os.getenv(
+        "YOUTUBE_PLAYER_CLIENTS", "default,web_embedded,android_vr,mweb"
+    )
+    last_error = None
     try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(url, download=True)
-            path = ydl.prepare_filename(info)
+        for client in [c.strip() for c in player_clients.split(",") if c.strip()]:
+            attempt_opts = dict(opts)
+            if client != "default":
+                attempt_opts["extractor_args"] = {
+                    "youtube": {"player_client": [client]}
+                }
+            try:
+                print(f"[pipeline] yt-dlp player client: {client}")
+                with yt_dlp.YoutubeDL(attempt_opts) as ydl:
+                    info = ydl.extract_info(url, download=True)
+                    path = ydl.prepare_filename(info)
+                break
+            except Exception as exc:
+                last_error = exc
+                print(f"[pipeline] {client} failed: {exc}")
+        else:
+            raise RuntimeError(f"yt-dlp failed for all player clients: {last_error}")
     finally:
         if cookie_copy and os.path.exists(cookie_copy):
             os.remove(cookie_copy)
